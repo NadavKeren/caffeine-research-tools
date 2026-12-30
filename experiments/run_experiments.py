@@ -732,8 +732,14 @@ def rankmap_settings(cache_size: int, quantum_size: int, num_of_quanta: int, obj
                 'rank-map.benefit.estimator' : RANKMAP_BENEFIT_ESTIMATOR,
                 'rank-map.decision-multiplier' : decision_multiplier,
                 'rank-map.half-life-multiplier' : RANKMAP_HALF_LIFE_MULTIPLIER,
-                'rank-map.validate-oracle' : False,
-                'rank-map.lfu-board-probation-size' : rankmap_lfu_probation_size(cache_size),
+                #* Always written out: application.conf keeps the last run's values, so a key left out
+                #* here would be inherited from whichever experiment set it last.
+                'rank-map.projection' : 'per-rank',
+                'rank-map.credit-cell-resolution' : 'by-quantum',
+                'rank-map.candidate-log' : '',
+                'rank-map.score-dump' : '',
+                'rank-map.check-against-naive' : False,
+                'rank-map.lfu-ghost-probation-size' : rankmap_lfu_probation_size(cache_size),
                 'rank-map.decision-log' : decision_log,
                 'rank-map.precompute.mode' : precompute_mode,
                 'rank-map.precompute.directory' : str(rank_data_dir(cache_size)),
@@ -983,6 +989,59 @@ def analyze_rankmap_estimators(cache_size: int, num_of_quanta: int, quantum_size
     console.print(summary.to_string(index=False))
 
 
+#* ---------------------------------------------------------------------------
+#* RankMap: every projection X latency benefit estimator X score memory
+#* ---------------------------------------------------------------------------
+
+RANKMAP_BASELINE_PROJECTIONS = ['per-rank', 'joint']
+RANKMAP_BASELINE_ESTIMATORS = ['fetch-window', 'lbu-average', 'last-latency', 'item-ewma']
+#* What a decision remembers of the ones before it, as rank-map.half-life-multiplier:
+#*   reset          - nothing: the boards are nullified and only the last interval counts
+#*   moving-average - score = w * previous score + (1 - w) * this interval's score, with
+#*                    w = 0.5 ^ (decision multiplier / half-life multiplier), 0.87 for 10 and 50
+RANKMAP_BASELINE_MEMORIES = {'reset' : 0, 'moving-average' : RANKMAP_HALF_LIFE_MULTIPLIER}
+RANKMAP_BASELINE_DECISION_MULTIPLIER = 10
+
+
+def run_rankmap_baselines(fname: str, trace_name: str, cache_size: int) -> None:
+    from itertools import product
+    from math import comb
+    import polars as pl
+
+    num_of_quanta = NUM_OF_QUANTA
+    quantum_size = cache_size // num_of_quanta
+    decision_multiplier = RANKMAP_BASELINE_DECISION_MULTIPLIER
+    candidates = comb(num_of_quanta + RANKMAP_NUM_OF_BLOCKS - 1, RANKMAP_NUM_OF_BLOCKS - 1)
+    combinations = list(product(RANKMAP_BASELINE_PROJECTIONS, RANKMAP_BASELINE_ESTIMATORS, RANKMAP_BASELINE_MEMORIES))
+    results = []
+
+    with Progress() as progress:
+        sweep = progress.add_task('[bold #bedcfe]RankMap baselines', total=len(combinations), start=True)
+
+        for projection, estimator, memory in combinations:
+            csv_filename = (f'RankMap-latency-{projection}-{estimator}-{memory}'
+                            f'-q{quantum_size}-d{decision_multiplier}-{OUTPUT_SUFFIX}')
+            #* Live ghosts rather than a recording: nothing is left on disk but the results.
+            run_rankmap_one(fname, trace_name, cache_size, quantum_size, num_of_quanta, candidates,
+                            'latency', decision_multiplier, decision_multiplier * cache_size,
+                            precompute_mode='off', force=False,
+                            progress_console=progress.console, csv_filename=csv_filename,
+                            extra_settings={'rank-map.projection' : projection,
+                                            'rank-map.benefit.estimator' : estimator,
+                                            'rank-map.half-life-multiplier' : RANKMAP_BASELINE_MEMORIES[memory]},
+                            extra_csv_data={'Projection' : projection, 'Score Memory' : memory})
+            results.append(f'{RESULTS_DIR}/{csv_filename}.csv')
+            progress.update(sweep, advance=1)
+
+    summary = (pl.concat([pl.read_csv(result) for result in results], how='diagonal_relaxed')
+               .select('Trace', 'Cache Size', 'Projection', 'Benefit Estimator', 'Score Memory',
+                       'Average Penalty', 'Hit Rate')
+               .sort('Average Penalty'))
+    summary.write_csv(f'{RESULTS_DIR}/RankMap-baselines-q{quantum_size}-d{decision_multiplier}-{OUTPUT_SUFFIX}.csv')
+    with pl.Config(tbl_rows=-1, tbl_cols=-1):
+        print(summary)
+
+
 def run_adaptive_CA(fname: str, trace_name: str, cache_size: int) -> None:
     csv_filename = f'ACA-{OUTPUT_SUFFIX}'
     run_test(fname, trace_name, cache_size, csv_filename, 'adaptive_ca',
@@ -1036,6 +1095,7 @@ def main():
     parser.add_argument('--rankmap-objective', help="What RankMap optimizes in the resolution sweep", choices=['latency', 'hit-ratio', 'both'], default='latency', required=False)
     parser.add_argument('--rankmap-max-candidates', help="Skip resolutions with more candidate allocations than this", type=int, default=RANKMAP_MAX_CANDIDATES, required=False)
     parser.add_argument('--run-rankmap-estimators', help="Compare RankMap's latency benefit estimators against static pipelines at every allocation", action='store_true', required=False)
+    parser.add_argument('--run-rankmap-baselines', help="Run RankMap with every projection, latency benefit estimator and score memory (reset or moving average)", action='store_true', required=False)
     parser.add_argument('--rankmap-grid-quanta', help="Quanta of the static grid and the RankMap runs in the estimator comparison", type=int, default=NUM_OF_QUANTA, required=False)
     parser.add_argument('--rankmap-estimator-decision-multiplier', help="The decision interval of the estimator comparison, as a multiple of the cache size", type=int, default=10, required=False)
     parser.add_argument('--rankmap-decision-multipliers', help="Comma separated decision intervals to sweep, each as a multiple of the cache size", type=str, default=','.join(str(m) for m in RANKMAP_DECISION_MULTIPLIERS), required=False)
@@ -1132,6 +1192,9 @@ def main():
     if args.run_rankmap_estimators:
         run_rankmap_estimator_sweep(file.name, trace_name, cache_size, args.rankmap_grid_quanta,
                                     args.rankmap_estimator_decision_multiplier)
+
+    if args.run_rankmap_baselines:
+        run_rankmap_baselines(file.name, trace_name, cache_size)
 
     if args.run_other:
         run_other(file.name, trace_name, cache_size)
